@@ -6,17 +6,11 @@ import logging
 from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.const import CONF_HOST, CONF_MAC
-from homeassistant.core import State, callback
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.restore_state import (
-    StoredState,
-)
-from homeassistant.helpers.restore_state import (
-    async_get as async_get_restore_state,
-)
-from homeassistant.util import dt as dt_util
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
 from .const import CONF_HAS_SUBWOOFER, DOMAIN
 
@@ -421,14 +415,34 @@ def unique_id_suffixes_for_entities(
     return suffixes
 
 
-async def _async_get_entity_last_state(entity: Entity) -> State | None:
-    """Return persisted HA state from the previous run, if any."""
-    if entity.hass is None or entity.entity_id is None:
+# Key in RestoreEntity extra data: last good state of a notify-only entity.
+_RESTORE_LAST_GOOD_STATE = "last_good_state"
+_UNUSABLE_RESTORE_STATES = ("unknown", "unavailable", "")
+
+
+async def _async_get_last_restorable_state(entity: Entity) -> str | None:
+    """
+    Return the previous run's usable HA state, if any.
+
+    Falls back to the last good notify-only state from extra restore data when
+    the saved state is ``unknown``/``unavailable`` (e.g. session lost on unload).
+    """
+    if (
+        not isinstance(entity, RestoreEntity)
+        or entity.hass is None
+        or entity.entity_id is None
+    ):
         return None
-    stored = async_get_restore_state(entity.hass).last_states.get(entity.entity_id)
-    if stored is None:
+    last = await entity.async_get_last_state()
+    if last is not None and last.state not in _UNUSABLE_RESTORE_STATES:
+        return last.state
+    extra = await entity.async_get_last_extra_data()
+    if extra is None:
         return None
-    return stored.state
+    value = extra.as_dict().get(_RESTORE_LAST_GOOD_STATE)
+    if not isinstance(value, str) or value in _UNUSABLE_RESTORE_STATES:
+        return None
+    return value
 
 
 def _coerce_select_option(value: Any, options: list[str]) -> str | None:
@@ -442,41 +456,32 @@ def _coerce_select_option(value: Any, options: list[str]) -> str | None:
     return lower_map.get(text.lower())
 
 
-def persist_notify_only_restore_state(entity: Entity, state: str | None) -> None:
-    """Keep last good HA state when unload saves unknown/unavailable."""
-    if (
-        not state
-        or state in ("unknown", "unavailable")
-        or entity.hass is None
-        or entity.entity_id is None
-    ):
-        return
-    async_get_restore_state(entity.hass).last_states[entity.entity_id] = StoredState(
-        State(entity.entity_id, state),
-        None,
-        dt_util.utcnow(),
-    )
+def notify_only_restore_extra_data(state: str | None) -> RestoredExtraData | None:
+    """Extra restore data keeping the last good state when HA saves unavailable."""
+    if not state or state in _UNUSABLE_RESTORE_STATES:
+        return None
+    return RestoredExtraData({_RESTORE_LAST_GOOD_STATE: state})
 
 
 async def restore_last_select_option(entity: SelectEntity, options: list[str]) -> bool:
     """Apply last HA state to a select when gRPC has no initial value."""
-    last = await _async_get_entity_last_state(entity)
-    if last is None or last.state in ("unknown", "unavailable", ""):
+    last = await _async_get_last_restorable_state(entity)
+    if last is None:
         return False
-    if last.state not in options:
-        options.append(last.state)
+    if last not in options:
+        options.append(last)
         entity._attr_options = options
-    entity._attr_current_option = last.state
+    entity._attr_current_option = last
     entity.async_write_ha_state()
     return True
 
 
 async def restore_last_switch_state(entity: SwitchEntity) -> bool:
     """Apply last HA on/off state when gRPC has no initial value."""
-    last = await _async_get_entity_last_state(entity)
-    if last is None or last.state not in ("on", "off"):
+    last = await _async_get_last_restorable_state(entity)
+    if last not in ("on", "off"):
         return False
-    entity._attr_is_on = last.state == "on"
+    entity._attr_is_on = last == "on"
     entity.async_write_ha_state()
     return True
 
@@ -506,10 +511,10 @@ async def restore_notify_only_switch(
         entity._attr_is_on = cached
         return True
 
-    last = await _async_get_entity_last_state(entity)
-    if last is None or last.state not in ("on", "off"):
+    last = await _async_get_last_restorable_state(entity)
+    if last not in ("on", "off"):
         return False
-    is_on = last.state == "on"
+    is_on = last == "on"
     entity._attr_is_on = is_on
     grpc_client.merge_notify_cache({grpc_path: is_on})
     return True
@@ -532,9 +537,7 @@ async def restore_notify_only_select(
     option = _coerce_select_option(grpc_client.notify_state.get(grpc_path), options)
     from_cache = option is not None
     if option is None:
-        last = await _async_get_entity_last_state(entity)
-        if last is not None and last.state not in ("unknown", "unavailable", ""):
-            option = last.state
+        option = await _async_get_last_restorable_state(entity)
     if option is None:
         return False
     if option not in options:
