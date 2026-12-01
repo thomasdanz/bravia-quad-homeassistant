@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.components.number import NumberMode
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, State
-from homeassistant.helpers.restore_state import StoredState, async_get
+from pytest_homeassistant_custom_component.common import mock_restore_cache
 
 from custom_components.bravia_quad.const import (
     DOMAIN,
@@ -693,11 +692,7 @@ async def test_notify_only_mapped_switch_restores_on_added(
     entity.async_write_ha_state = MagicMock()
     grpc_client.merge_notify_cache = MagicMock()
 
-    async_get(hass).last_states[entity.entity_id] = StoredState(
-        State(entity.entity_id, "on"),
-        None,
-        datetime.now(tz=UTC),
-    )
+    mock_restore_cache(hass, [State(entity.entity_id, "on")])
 
     await entity.async_added_to_hass()
 
@@ -705,6 +700,27 @@ async def test_notify_only_mapped_switch_restores_on_added(
     grpc_client.merge_notify_cache.assert_called_once_with(
         {"sound_setting.auto_volume": True}
     )
+
+
+@pytest.mark.asyncio
+async def test_readable_switch_without_initial_value_restores_on_added(
+    hass: HomeAssistant, grpc_client: MagicMock, grpc_entry: MagicMock
+) -> None:
+    """Night mode empty after GetStates seed falls back to the last HA state."""
+    mapping = mapping_for_grpc_path("sound_setting.night_mode")
+    assert mapping is not None
+    spec = entity_spec_for_mapping(mapping)
+    grpc_client.notify_state = {}
+    entity = BraviaGrpcMappedSwitch(grpc_client, grpc_entry, spec)
+    entity.entity_id = f"switch.{DOMAIN}_serial123_night_mode"
+    entity.hass = hass
+    entity.async_write_ha_state = MagicMock()
+
+    mock_restore_cache(hass, [State(entity.entity_id, "on")])
+
+    await entity.async_added_to_hass()
+
+    assert entity._attr_is_on is True
 
 
 @pytest.mark.asyncio
@@ -720,11 +736,7 @@ async def test_notify_only_mapped_select_restores_on_added(
     entity.async_write_ha_state = MagicMock()
     grpc_client.merge_notify_cache = MagicMock()
 
-    async_get(hass).last_states[entity.entity_id] = StoredState(
-        State(entity.entity_id, "auto"),
-        None,
-        datetime.now(tz=UTC),
-    )
+    mock_restore_cache(hass, [State(entity.entity_id, "auto")])
 
     await entity.async_added_to_hass()
 
